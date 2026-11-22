@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""顶会论文提交预检、只读保护清单快照与报告校验脚本（仅依赖 Python 标准库）。
+"""顶会论文提交预检、只读保护清单快照与报告校验脚本。
 
 功能：
 1. 双盲匿名与工作区路径泄漏扫描（POSIX/Windows 用户目录绝对路径、本地 URI、邮箱、第一人称自引、未脱敏致谢章节等）。
@@ -11,6 +11,7 @@
    - 对『无阻断』与『有阻断』统一强制检查必交章节实质内容与表格结构（拦截以“未执行数值对账”“略”敷衍的未完成报告，同时保留记载待审对象自身缺陷的有效负面报告）；
    - 对 auditor 报告按稿件声明的展示精度（Decimal 指数，含科学计数法）精确核算末位舍入容差（±0.5 × 10^exp），规范化状态列（拦截 `PASS（已核对）` 等绕过尝试），校验声称执行的脚本路径真实存在；
    - 对 arr 报告统一强制校验宣称映射表、混淆矩阵表、文献定位内容及全部四项顶会评分（Soundness / Excitement / Overall / Confidence）。
+6. 审稿过程与内部待办措辞扫描，并按送审稿件路径关联执行日志与报告判定。文本模式仅需 Python 标准库，PDF 模式需要至少一种可用的文本提取工具。
 """
 from __future__ import annotations
 
@@ -23,6 +24,9 @@ import json
 import os
 import pathlib
 import re
+import shlex
+import shutil
+import subprocess
 import sys
 import unittest
 from typing import Any
@@ -176,7 +180,246 @@ HEADER_CELL_KEYWORD_RE = re.compile(
     re.IGNORECASE,
 )
 
-FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+BQ_MARKER_RE = re.compile(r" {0,3}> ?")
+LI_MARKER_RE = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+")
+ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+|$)")
+FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+INLINE_TEX_CMD_RE = re.compile(r"\\(?:emph|textbf|textit|textrm|texttt|text|underline|mbox)\{([^{}]*)\}")
+EXTERNAL_APPROVAL_TERMS = "regulatory judicial irb fda institutional government court legal clinical agency".split()
+AWAITING_CONTEXT = (
+    rf"(?:(?!\b(?:{'|'.join(EXTERNAL_APPROVAL_TERMS)})\b)[^.\n;!?,]){{0,40}}?"
+)
+INTERNAL_REVIEW_CONTEXT = (
+    r"review|approval|sign-?off|verification|confirmation|authorization|clearance|audit|upload|submission|author|human|principal"
+)
+
+PROCESS_LEAKAGE_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
+    (
+        "awaiting_review_approval",
+        re.compile(
+            r"\bawaiting\s+(?:(?:final|internal|human|author|co-?author|principal(?:-review)?)\s+"
+            rf"{AWAITING_CONTEXT}\b(?:review|approval|sign-?off)|{AWAITING_CONTEXT}\bsign-?off|"
+            rf"{AWAITING_CONTEXT}\bapproval\s+(?:to|for)\s+(?:upload|submit|publish|release))\b",
+            re.IGNORECASE,
+        ),
+        "待审批措辞",
+    ),
+    ("not_authorization_to_upload", re.compile(r"(?i)\bnot\s+an\s+authorization\s+to\s+upload\b"), "禁止上传提示"),
+    (
+        "remains_outstanding",
+        re.compile(
+            r"(?:" + "".join(rf"(?<!\b{term} )" for term in EXTERNAL_APPROVAL_TERMS)
+            + rf"\b(?:{INTERNAL_REVIEW_CONTEXT})\b"
+            r"(?:[^.\n;!?,]|,(?!\s*(?:and|but|while|whereas|yet|or|so|however|although|though)\b)){0,60}?"
+            r"\bremains?\s+outstanding\b|\bremains?\s+outstanding\b[^.\n;!?,]{0,40}?"
+            r"\b(?:before|prior\s+to)\s+(?:upload|submission|posting|publication)\b)",
+            re.IGNORECASE,
+        ),
+        "未完待办措辞",
+    ),
+    (
+        "pending_author_action",
+        re.compile(
+            r"\b(?:pending\s+author\s+(?:verification|confirmation|sign-?off)|"
+            r"(?:author(?:['\u2019]s)?|human)\s+(?:final\s+)?(?:review|approval|sign-?off|verification|confirmation)"
+            r"\s+(?:is|are)\s+(?:still\s+)?(?:required|pending))\b",
+            re.IGNORECASE,
+        ),
+        "待作者签认",
+    ),
+    (
+        "author_must_verify",
+        re.compile(
+            r"\b(?:(?:the\s+)?(?:author|human)\s+must\s+(?:confirm|verify|complete\s+final\s+verification)"
+            r"|must\s+complete\s+final\s+verification)\b",
+            re.IGNORECASE,
+        ),
+        "作者待核验命令",
+    ),
+    (
+        "draft_upload_marker",
+        re.compile(
+            r"\bPLACEHOLDER\b|(?i:(?:\b(?:draft\s+skeleton|not\s+for\s+upload)\b"
+            r"|\[\s*placeholder[^\]]*\]|\bplaceholder\s*(?:(?:text|section|table|figure|tbd|here)\b|:)))"
+        ),
+        "草稿占位标记",
+    ),
+    (
+        "cn_process_leakage",
+        re.compile(r"待\s*作\s*者\s*确\s*认|待\s*作\s*者\s*填\s*入|尚\s*待\s*终\s*审|不\s*可\s*上\s*传|草\s*稿\s*骨\s*架"),
+        "中文过程残留",
+    ),
+]
+
+
+class PdfExtractionError(RuntimeError):
+    """所有 PDF 文本提取候选均未得到有效文本。"""
+
+
+def extract_pdf_text(path: pathlib.Path) -> tuple[str, list[int]]:
+    """按候选顺序提取 PDF 文本并返回未覆盖页码。"""
+    attempt_errors: list[str] = []
+    for tool in ("pdftotext", "pypdf", "PyPDF2", "fitz"):
+        try:
+            if tool == "pdftotext":
+                executable = shutil.which(tool)
+                if executable is None:
+                    attempt_errors.append(f"{tool}: 未安装")
+                    continue
+                result = subprocess.run([executable, str(path), "-"], capture_output=True, timeout=60)
+                if result.returncode:
+                    stderr = " ".join(result.stderr.decode("utf-8", errors="replace").split())
+                    detail = f": {stderr}" if stderr else ""
+                    attempt_errors.append(f"{tool}: 退出码 {result.returncode}{detail}")
+                    continue
+                pages = result.stdout.decode("utf-8", errors="replace").split("\f")
+                if pages[-1] == "":
+                    pages.pop()
+            elif tool == "fitz":
+                document = __import__(tool).open(str(path))
+                try:
+                    pages = [page.get_text() or "" for page in document]
+                finally:
+                    close = getattr(document, "close", None)
+                    if close is not None:
+                        close()
+            else:
+                reader = __import__(tool).PdfReader(str(path))
+                pages = [page.extract_text() or "" for page in reader.pages]
+            joined = "\n".join(pages)
+            if joined.strip():
+                return joined, [i for i, page in enumerate(pages, 1) if not page.strip()]
+            attempt_errors.append(f"{tool}: 提取文本为空")
+        except Exception as exc:
+            attempt_errors.append(f"{tool}: {type(exc).__name__}: {exc}")
+    raise PdfExtractionError(f"无法从 PDF 提取有效文本（{path}）：{'; '.join(attempt_errors)}")
+
+
+def _strip_tex_comment_info(line: str) -> tuple[str, bool]:
+    i = 0
+    while i < len(line):
+        if line[i] == "%":
+            bs = 0
+            j = i - 1
+            while j >= 0 and line[j] == "\\":
+                bs += 1
+                j -= 1
+            if bs % 2 == 0:
+                prefix = line[:i]
+                tight = bool(prefix) and prefix[-1].isascii() and prefix[-1].isalpha()
+                return prefix, tight
+        i += 1
+    return line, False
+
+
+def _unwrap_tex_inline_with_map(text: str, line_map: list[int]) -> tuple[str, list[int]]:
+    while INLINE_TEX_CMD_RE.search(text):
+        new_chars: list[str] = []
+        new_map: list[int] = []
+        last = 0
+        for m in INLINE_TEX_CMD_RE.finditer(text):
+            new_chars.extend((text[last : m.start()], m.group(1)))
+            new_map.extend(line_map[last : m.start()])
+            new_map.extend(line_map[m.start(1) : m.end(1)])
+            last = m.end()
+        new_chars.append(text[last:])
+        new_map.extend(line_map[last:])
+        text, line_map = "".join(new_chars), new_map
+    return text, line_map
+
+
+def scan_process_leakage_lines(
+    raw_lines: list[str],
+    suffix: str,
+    allow_draft_skeleton: bool = False,
+) -> list[dict[str, Any]]:
+    ext = suffix.lower()
+    is_markdown = ext in (".md", ".markdown")
+    peeled_lookup: dict[int, tuple[str, bool, bool]] = {}
+    if is_markdown:
+        peeled_rows, _ = _iter_md_containers_and_fences(raw_lines)
+        peeled_lookup = {idx: (rest, in_f, new_block) for idx, _, rest, in_f, new_block in peeled_rows}
+
+    paragraphs: list[list[tuple[int, str, bool]]] = []
+    cur: list[tuple[int, str, bool]] = []
+    for idx, raw_ln in enumerate(raw_lines, 1):
+        if not raw_ln.strip():
+            if cur:
+                paragraphs.append(cur)
+                cur = []
+            continue
+        if is_markdown:
+            peeled_rest, in_f, new_block = peeled_lookup.get(idx, ("", True, False))
+            if (in_f or new_block) and cur:
+                paragraphs.append(cur)
+                cur = []
+            if in_f:
+                continue
+            cleaned = peeled_rest.replace("\u00ad", "")
+            tight = False
+        else:
+            cleaned = raw_ln.replace("\u00ad", "")
+            tight = False
+            if ext == ".tex":
+                cleaned, tight = _strip_tex_comment_info(cleaned)
+                while INLINE_TEX_CMD_RE.search(cleaned):
+                    cleaned = INLINE_TEX_CMD_RE.sub(r"\1", cleaned)
+        cleaned = " ".join(cleaned.strip().split())
+        if not cleaned:
+            if is_markdown and cur:
+                paragraphs.append(cur)
+                cur = []
+            continue
+        cur.append((idx, cleaned, tight))
+    if cur:
+        paragraphs.append(cur)
+
+    findings: list[dict[str, Any]] = []
+    severity = "warning" if allow_draft_skeleton else "blocker"
+    for para in paragraphs:
+        chars: list[str] = []
+        char_lines: list[int] = []
+        prev_txt = ""
+        prev_tight = False
+        for idx, txt, tight in para:
+            if chars:
+                no_space = (
+                    (prev_tight and bool(re.match(r"^[A-Za-z]", txt)))
+                    or (bool(re.search(r"[A-Za-z]-$", prev_txt)) and bool(re.match(r"^[A-Za-z]", txt)))
+                )
+                if not no_space:
+                    chars.append(" ")
+                    char_lines.append(idx)
+            chars.extend(txt)
+            char_lines.extend([idx] * len(txt))
+            prev_txt = txt
+            prev_tight = tight
+        joined = "".join(chars)
+        if ext == ".tex":
+            joined, char_lines = _unwrap_tex_inline_with_map(joined, char_lines)
+        if not joined:
+            continue
+        for rule_id, pat, note in PROCESS_LEAKAGE_PATTERNS:
+            for m in pat.finditer(joined):
+                s_idx = char_lines[m.start()]
+                e_idx = char_lines[max(m.start(), m.end() - 1)]
+                left = max(0, m.start() - 30)
+                right = min(len(joined), m.end() + 30)
+                findings.append(
+                    {
+                        "line": s_idx,
+                        "end_line": e_idx,
+                        "rule": rule_id,
+                        "match": m.group(0),
+                        "snippet": joined[left:right],
+                        "note": note,
+                        "severity": severity,
+                    }
+                )
+    findings.sort(key=lambda d: (d["line"], d["end_line"], d["rule"]))
+    return findings
+
 
 LEAK_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
     (
@@ -240,22 +483,80 @@ REPRO_PARAM_MARKERS: tuple[re.Pattern[str], ...] = (
 )
 
 
-def parse_lines_with_fence_state(lines: list[str]) -> tuple[list[tuple[int, str, bool]], bool]:
-    """返回非围栏分隔符行的 (行号, 行内容, 是否在代码围栏内) 列表，以及围栏是否在文末正常闭合。"""
-    out: list[tuple[int, str, bool]] = []
-    active_fence: str | None = None
+def _peel_md_containers(line: str, containers: list[tuple[str, int]]) -> tuple[int, str]:
+    pos = 0
+    matched = 0
+    for kind, indent in containers:
+        if kind == "quote":
+            marker = BQ_MARKER_RE.match(line, pos)
+            if marker is None:
+                break
+            pos = marker.end()
+        else:
+            rest = line[pos:]
+            if rest.strip() and not rest.startswith(" " * indent):
+                break
+            pos = min(len(line), pos + indent)
+        matched += 1
+    return matched, line[pos:]
+
+
+def _iter_md_containers_and_fences(lines: list[str]) -> tuple[list[tuple[int, str, str, bool, bool]], bool]:
+    """返回每行的行号、原文、剥离容器后的正文、围栏状态与段落边界。"""
+    out: list[tuple[int, str, str, bool, bool]] = []
+    containers: list[tuple[str, int]] = []
+    active_fence: tuple[str, int, int] | None = None
+    quote_depth = 0
+    after_heading = False
     for idx, ln in enumerate(lines, 1):
-        m = FENCE_OPEN_RE.match(ln)
-        if m:
-            marker = m.group(1)
-            if active_fence is None:
-                active_fence = marker
-                continue
-            if marker[0] == active_fence[0] and len(marker) >= len(active_fence):
+        matched, rest = _peel_md_containers(ln, containers)
+        if matched < len(containers):
+            containers = containers[:matched]
+            if active_fence is not None and active_fence[2] > len(containers):
+                active_fence = None
+        if active_fence is not None:
+            f_char, f_len, _ = active_fence
+            closing = FENCE_CLOSE_RE.match(rest)
+            if closing and closing[1][0] == f_char and len(closing[1]) >= f_len:
                 active_fence = None
                 continue
-        out.append((idx, ln, active_fence is not None))
+            out.append((idx, ln, rest, True, False))
+            continue
+        new_list_item = False
+        while rest:
+            mbq = BQ_MARKER_RE.match(rest)
+            if mbq:
+                containers.append(("quote", 0))
+                rest = rest[mbq.end() :]
+                continue
+            mli = LI_MARKER_RE.match(rest)
+            if mli:
+                new_list_item = True
+                containers.append(("list", mli.end()))
+                rest = rest[mli.end() :]
+                continue
+            break
+        next_quote_depth = sum(kind == "quote" for kind, _ in containers)
+        heading = ATX_HEADING_RE.match(rest) is not None
+        new_block = new_list_item or quote_depth != next_quote_depth or heading or after_heading
+        quote_depth = next_quote_depth
+        after_heading = heading
+        m = FENCE_OPEN_RE.match(rest)
+        if m:
+            marker, info = m.group(1), m.group(2)
+            if marker[0] == "`" and "`" in info:
+                out.append((idx, ln, rest, False, new_block))
+                continue
+            active_fence = (marker[0], len(marker), len(containers))
+            continue
+        out.append((idx, ln, rest, False, new_block))
     return out, active_fence is None
+
+
+def parse_lines_with_fence_state(lines: list[str]) -> tuple[list[tuple[int, str, bool]], bool]:
+    """返回非围栏分隔符行的 (行号, 行内容, 是否在代码围栏内) 列表，以及围栏是否在文末正常闭合。"""
+    rows, closed = _iter_md_containers_and_fences(lines)
+    return [(idx, ln, in_f) for idx, ln, _rest, in_f, _new_block in rows], closed
 
 
 def iter_outside_fences(lines: list[str]) -> tuple[list[tuple[int, str]], bool]:
@@ -789,6 +1090,10 @@ def parse_final_verdict(
     report_type: str = "any",
     workdir: pathlib.Path | None = None,
     task_md: pathlib.Path | None = None,
+    exec_log: pathlib.Path | None = None,
+    prompt_file: pathlib.Path | None = None,
+    report_path: pathlib.Path | None = None,
+    exec_workdir: pathlib.Path | None = None,
 ) -> tuple[bool, str]:
     """Fail-closed 解析审查报告的章节完整性与末行独立总体判定。"""
     if report_type not in REQUIRED_SECTIONS_BY_TYPE:
@@ -850,6 +1155,36 @@ def parse_final_verdict(
     if not sec_ok:
         return False, sec_err
 
+    if exec_log is not None:
+        scan_root = workdir if workdir is not None else (task_md.parent if task_md is not None else None)
+        ok_ev, state_info, err_ev = extract_verified_precheck_events(
+            exec_log, prompt_file, default_workdir=scan_root, exec_workdir=exec_workdir
+        )
+        if not ok_ev:
+            return False, f"执行日志未通过预检核验：{err_ev}"
+        strict_by_file: dict[str, bool] = state_info["strict_blocker_by_file"]
+        saw_strict_file: set[str] = state_info["saw_strict_by_file"]
+        saw_exempt_file: set[str] = state_info["saw_exempt_by_file"]
+
+        targets = _extract_task_manuscript_targets(task_md, scan_root, report_path) if task_md is not None else []
+        targets = targets or list(strict_by_file)
+        missing_targets = [key for key in targets if key not in strict_by_file]
+        if missing_targets:
+            return False, f"执行日志缺少送审目标稿件 ({', '.join(missing_targets)}) 的预检扫描记录"
+        blocked_keys = [key for key in targets if strict_by_file[key]]
+        any_exempt_only = any(key in saw_exempt_file and key not in saw_strict_file for key in targets)
+
+        if blocked_keys and verdict == "无阻断":
+            return False, f"运行日志显示稿件 ({', '.join(blocked_keys)}) 严格预检命中过程残留阻断项，审计报告不得判为无阻断"
+        if any_exempt_only and verdict == "无阻断":
+            header = []
+            for line in outside_non_empty:
+                if re.match(r"^(?:#+\s*|\d+\.\s*|\*\*\s*)?一、\S+", line):
+                    break
+                header.append(line)
+            if not any("骨架阶段豁免，不可上传" in line for line in header):
+                return False, "运行日志仅包含 --allow-draft-skeleton 骨架豁免扫描，无阻断报告头部必须注明「骨架阶段豁免，不可上传」"
+
     return verdict == "无阻断", verdict
 
 
@@ -861,6 +1196,59 @@ PATH_CANDIDATE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?<![A-Za-z0-9_])(?:/[^\s`'\"()[\]{}<>,;:，、。；：！？]+|(?:[^\s`'\"()[\]{}<>,;:，、。；：！？]+/)+[^\s`'\"()[\]{}<>,;:，、。；：！？]+|[^\s`'\"()[\]{}<>,;:，、。；：！？]+\.(?:tex|typ|md|json|csv|bib|py|sh|yaml|yml|txt))"),
 )
 PUNCT_STRIP_CHARS = "`'\"()[]{}<>.,;:，、。；：！？"
+MANUSCRIPT_LINK_RE = re.compile(
+    r"\]\([ \t]*(<[^<>\n]+>|(?:[^()\s]+|\([^()\n]*\))+)"
+    r"""(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*\)"""
+)
+BARE_MANUSCRIPT_PATH_RE = re.compile(
+    r"(?<![\w./~-])(?:https?://[^\s<>()]+|mailto:[^\s<>()]+"
+    r"|[^\s`'\"()[\]{}<>:：；;，,、。！？]+)",
+    re.IGNORECASE,
+)
+OUTPUT_PATH_CONTEXT_RE = re.compile(
+    r"(?:输出报告|报告输出|报告写入|写入报告|输出至|写入|落盘|保存为?|生成|(?<!\w)(?:output|out_md))"
+    r"[ \t]*[：:=]?[ \t]*$"
+)
+
+
+def _extract_task_manuscript_targets(
+    task_md: pathlib.Path,
+    workdir: pathlib.Path | None,
+    report_path: pathlib.Path | None,
+) -> list[str]:
+    """优先识别界定路径，再在其余文字中查找裸路径。"""
+    task_text = task_md.read_text(encoding="utf-8")
+    masked = task_text
+    candidates: list[tuple[int, str]] = []
+    for pattern in (MANUSCRIPT_LINK_RE, *PATH_CANDIDATE_PATTERNS[1:3]):
+        remaining = list(masked)
+        for match in pattern.finditer(masked):
+            candidates.append((match.start(), match[1]))
+            remaining[match.start() : match.end()] = " " * len(match[0])
+        masked = "".join(remaining)
+    candidates.extend((match.start(), match[0]) for match in BARE_MANUSCRIPT_PATH_RE.finditer(masked))
+
+    base = str(workdir) if workdir is not None else None
+    excluded = {_normalize_manuscript_key(str(task_md), base)}
+    if report_path is not None:
+        excluded.add(_normalize_manuscript_key(str(report_path), base))
+
+    targets: dict[str, None] = {}
+    for offset, candidate in sorted(candidates):
+        path = candidate.strip().lstrip("<").rstrip(PUNCT_STRIP_CHARS)
+        if path.startswith(("http://", "https://", "mailto:")) or ":" in path:
+            continue
+        suffix = pathlib.Path(path).suffix.lower()
+        if suffix not in (".tex", ".typ", ".pdf", ".md"):
+            continue
+        key = _normalize_manuscript_key(path, base)
+        if key in excluded:
+            continue
+        line_prefix = task_text[task_text.rfind("\n", 0, offset) + 1 : offset]
+        if suffix == ".md" and OUTPUT_PATH_CONTEXT_RE.search(line_prefix):
+            continue
+        targets[key] = None
+    return list(targets)
 
 
 def collect_protected_files(
@@ -977,46 +1365,258 @@ def compute_files_snapshot(
     return "\n".join(rows) + "\n"
 
 
-PRECHECK_EXEC_EVENT_RE = re.compile(
-    r"(?ms)^exec\s*\n"
-    r"/bin/(?:ba)?sh\s+-lc\s+['\"]?\s*python3?\s+(?!-c\b)[^\n;|&]*?submission_precheck\.py\b[^\n;|&]*?(?:\n\s*)?succeeded\s+in\s+\d+\s*ms:\s*\n"
-    r"\{\s*\n\s*\"manuscripts\"\s*:\s*\[\s*\n\s*\{\s*\n\s*\"file\"\s*:\s*\"[^\"]+\".*?\n\s*\"n_summaries_loaded\"\s*:\s*\d+",
+PRECHECK_EVENT_HEADER_RE = re.compile(
+    r"(?m)^exec[ \t]*\n"
+    r"/bin/(?:ba|z)?sh[ \t]+-lc[ \t]+(?P<shell_quote>['\"])?[ \t]*(?:[^;\s|&=]+=[^;\s|&]+[ \t]+)*"
+    r"python3?[ \t]+(?P<command>(?!-)(?:['\"][^'\"\n;|&]*/submission_precheck\.py['\"]"
+    r"|(?:[^'\"\s;|&]+/)?submission_precheck\.py)(?=[ \t'\"\n])[^\n;|&]*?)"
+    r"(?:[ \t]+in[ \t]+(?P<cwd>[^\n'\"]+?))?"
+    r"(?:[ \t]*\n[ \t]*|[ \t]+)(?P<status>succeeded|exited[ \t]+\d+)[ \t]+in[ \t]+\d+[ \t]*ms:[ \t]*\n"
 )
+NEXT_TRANSCRIPT_BOUNDARY_RE = re.compile(
+    r"(?m)^(?:exec[ \t]*\n(?=/bin/(?:ba|z)?sh[ \t]+-lc\b)"
+    r"|tokens used[ \t]*\n(?=\d[\d,]*[ \t]*(?:\n|\Z))"
+    r"|(?P<turn>codex|thinking)[ \t]*\n)"
+)
+EXEC_OUTPUT_ERROR_RE = re.compile(r"^[ \t]*(?:Traceback \(most recent call last\):|\[ERROR\b)")
+FIRST_TURN_START_RE = re.compile(r"(?m)^(?:codex|thinking|exec)[ \t]*$")
+USER_ECHO_HEADER_RE = re.compile(r"(?m)^--------[ \t]*\nuser[ \t]*\n")
+EXEC_WORKDIR_BANNER_RE = re.compile(r"(?m)^workdir:[ \t]*(.+?)[ \t]*$")
+NON_SCAN_OPTIONS = frozenset({
+    "--selftest", "--help", "-h", "--collect-protected", "--snapshot", "--verify-exec-log", "--check-verdict",
+})
+
+
+def _is_auxiliary_precheck(header: re.Match[str]) -> bool:
+    command = header["command"].rstrip()
+    quote = header["shell_quote"]
+    if quote and command.endswith(quote):
+        command = command[:-1]
+    try:
+        _, *args = shlex.split(command)
+    except ValueError:
+        return False
+    for arg in args:
+        if arg == "--":
+            break
+        if arg.partition("=")[0] in NON_SCAN_OPTIONS:
+            return True
+    return False
+
+
+def _find_next_transcript_boundary(stripped: str, start_pos: int) -> int:
+    for match in NEXT_TRANSCRIPT_BOUNDARY_RE.finditer(stripped, start_pos):
+        if match["turn"]:
+            end = next(
+                (item.start() for item in NEXT_TRANSCRIPT_BOUNDARY_RE.finditer(stripped, match.end()) if not item["turn"]),
+                len(stripped),
+            )
+            segment = stripped[match.end() : end].splitlines()
+            parsed, closed = parse_lines_with_fence_state(segment)
+            if any(EXEC_OUTPUT_ERROR_RE.match(line) for _, line, fenced in parsed if not fenced or not closed):
+                continue
+        return match.start()
+    return len(stripped)
+
+
+def _subpath_rel(path_norm: str, root_norm: str) -> str | None:
+    if path_norm == root_norm:
+        return None
+    try:
+        rel = os.path.relpath(path_norm, root_norm)
+    except ValueError:
+        return None
+    if rel in (".", "..") or rel.startswith("../") or rel.startswith("..\\") or os.path.isabs(rel):
+        return None
+    return rel
+
+
+def _normalize_manuscript_key(file_str: str, base_cwd: str | None) -> str:
+    raw = file_str.strip()
+    return os.path.abspath(os.path.join(base_cwd or "", raw))
+
+
+def _strip_prompt_echo_prefix(log_text: str, prompt_text: str) -> str:
+    log_norm = log_text.replace("\r\n", "\n")
+    pt = prompt_text.replace("\r\n", "\n").rstrip("\n")
+    if not pt:
+        return log_norm
+    m_user = USER_ECHO_HEADER_RE.search(log_norm)
+    if m_user and log_norm[m_user.end() :].startswith(pt):
+        return log_norm[: m_user.end()] + log_norm[m_user.end() + len(pt) :]
+    if log_norm.startswith(pt):
+        return log_norm[len(pt) :]
+    m_turn = FIRST_TURN_START_RE.search(log_norm)
+    idx = log_norm.find(pt)
+    if idx != -1 and (m_turn is None or idx < m_turn.start()):
+        return log_norm[:idx] + log_norm[idx + len(pt) :]
+    cut = m_turn.start() if m_turn else len(log_norm)
+    echo_head = log_norm[:cut]
+    tail = log_norm[cut:]
+    echoed_lines = {line.strip() for line in pt.splitlines() if line.strip()}
+    return "".join(line for line in echo_head.splitlines(keepends=True) if line.strip() not in echoed_lines) + tail
+
+
+def extract_verified_precheck_events(
+    log_path: pathlib.Path,
+    prompt_path: pathlib.Path | None = None,
+    default_workdir: pathlib.Path | None = None,
+    exec_workdir: pathlib.Path | None = None,
+) -> tuple[bool, dict[str, Any], str]:
+    if not log_path.is_file():
+        return False, {}, "运行日志不存在"
+    log_text = log_path.read_text(encoding="utf-8")
+    prompt_text = prompt_path.read_text(encoding="utf-8") if prompt_path is not None else ""
+    stripped = _strip_prompt_echo_prefix(log_text, prompt_text)
+
+    ro_root: str | None = str(exec_workdir) if exec_workdir is not None else None
+    if ro_root is None:
+        m_u = USER_ECHO_HEADER_RE.search(stripped)
+        m_t = FIRST_TURN_START_RE.search(stripped)
+        ends = [m.start() for m in (m_u, m_t) if m is not None]
+        banner_end = min(ends) if ends else len(stripped)
+        m_wd = EXEC_WORKDIR_BANNER_RE.search(stripped[:banner_end])
+        if m_wd:
+            ro_root = m_wd.group(1).strip()
+
+    events: list[dict[str, Any]] = []
+    strict_blocker_by_file: dict[str, bool] = {}
+    saw_strict_by_file: set[str] = set()
+    saw_exempt_by_file: set[str] = set()
+    decoder = json.JSONDecoder()
+    base_default = str(default_workdir) if default_workdir is not None else None
+    w_norm = os.path.abspath(base_default) if base_default else None
+    ro_norm = os.path.abspath(ro_root) if ro_root else None
+    for hm in PRECHECK_EVENT_HEADER_RE.finditer(stripped):
+        event_cwd = hm["cwd"]
+        status_tok = hm["status"]
+        if status_tok == "succeeded":
+            if _is_auxiliary_precheck(hm):
+                continue
+            exit_code = 0
+        elif status_tok == "exited 1":
+            exit_code = 1
+        else:
+            return False, {}, f"预检命令以非法或异常状态 {status_tok!r} 结束"
+        nxt_pos = _find_next_transcript_boundary(stripped, hm.end())
+        body = stripped[hm.end() : nxt_pos]
+        body_ls = body.lstrip()
+        if not body_ls.startswith("{"):
+            return False, {}, "预检命令事件体未紧随输出 JSON 对象"
+        try:
+            obj, end_pos = decoder.raw_decode(body_ls)
+        except json.JSONDecodeError as exc:
+            return False, {}, f"预检命令事件 JSON 截断或非法：{exc}"
+        if body_ls[end_pos:].strip():
+            return False, {}, "预检命令事件 JSON 尾部含未预期内容或崩溃堆栈"
+        if not isinstance(obj, dict):
+            return False, {}, "预检事件顶层不是 JSON 对象"
+        ms = obj.get("manuscripts")
+        if not isinstance(ms, list) or not ms or not all(isinstance(m, dict) and isinstance(m.get("file"), str) and m["file"].strip() for m in ms):
+            return False, {}, "预检事件缺少非空 manuscripts 列表或 file 字段"
+        if type(obj.get("n_summaries_loaded")) is not int:
+            return False, {}, "预检事件缺少整型 n_summaries_loaded"
+
+        is_legacy = "process_leakage_blockers" not in obj
+        actual_blockers = 0
+        actual_warnings = 0
+        per_file_blocker: dict[str, bool] = {}
+        eff_cwd = event_cwd.strip() if event_cwd else (ro_root if ro_root else base_default)
+        for m in ms:
+            raw_key = _normalize_manuscript_key(m["file"], eff_cwd)
+            if ro_norm is not None and w_norm is not None:
+                rel_ro = _subpath_rel(raw_key, ro_norm)
+                canon_key = os.path.normpath(os.path.join(w_norm, rel_ro)) if rel_ro is not None else raw_key
+            else:
+                canon_key = raw_key
+            has_pl = "process_leakage" in m
+            pl = m.get("process_leakage")
+            m_blk = False
+            if not is_legacy:
+                if not isinstance(pl, list):
+                    return False, {}, "新格式预检事件 process_leakage 必须为列表"
+            elif has_pl and not isinstance(pl, list):
+                return False, {}, "旧版预检事件若含 process_leakage 必须为列表"
+            if isinstance(pl, list):
+                if not all(isinstance(it, dict) for it in pl):
+                    return False, {}, "process_leakage 明细格式非法"
+                for it in pl:
+                    sev = it.get("severity")
+                    if sev not in ("blocker", "warning"):
+                        return False, {}, f"process_leakage 明细包含未知或缺失 severity：{sev!r}"
+                    if sev == "blocker":
+                        actual_blockers += 1
+                        m_blk = True
+                    else:
+                        actual_warnings += 1
+            per_file_blocker[canon_key] = per_file_blocker.get(canon_key, False) or m_blk
+
+        if is_legacy:
+            if "allow_draft_skeleton" in obj and type(obj.get("allow_draft_skeleton")) is not bool:
+                return False, {}, "旧版事件 allow_draft_skeleton 类型非法"
+            if obj.get("allow_draft_skeleton") is True or actual_blockers > 0 or exit_code != 0:
+                return False, {}, "旧版 succeeded 事件不得包含阻断项、骨架豁免或非零退出"
+            allow_exempt = False
+        else:
+            if type(obj.get("allow_draft_skeleton")) is not bool:
+                return False, {}, "新格式预检事件必须包含布尔型 allow_draft_skeleton"
+            allow_exempt = obj["allow_draft_skeleton"]
+            blk = obj.get("process_leakage_blockers")
+            if type(blk) is not int:
+                return False, {}, "process_leakage_blockers 必须为整型"
+            if "process_leakage_warnings" in obj:
+                if type(obj.get("process_leakage_warnings")) is not int:
+                    return False, {}, "process_leakage_warnings 必须为整型"
+                if obj["process_leakage_warnings"] != actual_warnings:
+                    return False, {}, "process_leakage_warnings 与明细计数不一致"
+            if exit_code == 1:
+                if allow_exempt or blk <= 0 or blk != actual_blockers:
+                    return False, {}, "exited 1 状态、模式或阻断计数与明细不一致"
+            else:
+                if blk != 0 or actual_blockers > 0:
+                    return False, {}, "succeeded 状态不得存在过程残留阻断"
+
+        for key, m_blk in per_file_blocker.items():
+            if not is_legacy and not allow_exempt:
+                strict_blocker_by_file[key] = m_blk
+                saw_strict_by_file.add(key)
+            else:
+                strict_blocker_by_file.setdefault(key, False)
+                if allow_exempt:
+                    saw_exempt_by_file.add(key)
+        events.append(obj)
+
+    if events:
+        return True, {
+            "events": events,
+            "strict_blocker_by_file": strict_blocker_by_file,
+            "saw_strict_by_file": saw_strict_by_file,
+            "saw_exempt_by_file": saw_exempt_by_file,
+        }, ""
+    return False, {}, "运行日志（剔除提示词回显后）缺少有效 submission_precheck.py 扫描命令事件"
 
 
 def verify_cli_execution_log(
     log_path: pathlib.Path, prompt_path: pathlib.Path | None = None
 ) -> tuple[bool, str]:
-    """核验 CLI 运行日志中除回显提示词外，必须包含真实执行 submission_precheck.py 命令并紧随其后产出 JSON 扫描结果（含 \"manuscripts\" 列表对象与整型 \"n_summaries_loaded\"）的完整命令事件块。
-    从而拦截仅运行 pwd/ls、仅用 sed/cat 读取脚本源码，或仅回显提示词的伪执行日志。
-    """
-    if not log_path.is_file():
-        return False, "运行日志不存在"
-    log_text = log_path.read_text(encoding="utf-8", errors="ignore")
-    prompt_text = (
-        prompt_path.read_text(encoding="utf-8", errors="ignore")
-        if (prompt_path is not None and prompt_path.is_file())
-        else ""
-    )
-    stripped = log_text
-    if prompt_text:
-        stripped = stripped.replace(prompt_text, "")
-        for pline in prompt_text.splitlines():
-            p_clean = pline.strip()
-            if len(p_clean) >= 12:
-                stripped = stripped.replace(p_clean, "")
-
-    if PRECHECK_EXEC_EVENT_RE.search(stripped):
-        return True, ""
-    return (
-        False,
-        "运行日志（剔除提示词回显后）缺少真实执行 submission_precheck.py 并紧随产出 JSON 扫描结果的命令事件块",
-    )
+    """要求去除提示词回显后至少存在一个有效稿件扫描事件。"""
+    try:
+        ok, _info, err = extract_verified_precheck_events(log_path, prompt_path)
+    except (OSError, UnicodeError) as exc:
+        return False, str(exc)
+    return ok, err
 
 
-def scan_manuscript(path: pathlib.Path) -> dict[str, Any]:
-    """扫描单份稿件的双盲泄漏、合规章节标题与表格数值概览。"""
-    text = path.read_text(encoding="utf-8")
+def scan_manuscript(path: pathlib.Path, allow_draft_skeleton: bool = False) -> dict[str, Any]:
+    """扫描单份稿件的双盲泄漏、合规章节标题、表格概览及审稿过程残留。"""
+    is_pdf = path.suffix.lower() == ".pdf"
+    if is_pdf:
+        text, pdf_empty_pages = extract_pdf_text(path)
+        if not text.strip():
+            raise PdfExtractionError(f"PDF 提取文本为空：{path}")
+    else:
+        text = path.read_text(encoding="utf-8")
+        pdf_empty_pages = []
     lines = text.splitlines()
     leaks: list[dict[str, Any]] = []
     for idx, line in enumerate(lines, 1):
@@ -1032,7 +1632,7 @@ def scan_manuscript(path: pathlib.Path) -> dict[str, Any]:
                     }
                 )
 
-    headings = extract_headings(lines)
+    headings = [] if is_pdf else extract_headings(lines)
     compliance: dict[str, bool] = {}
     for label, hpat in COMPLIANCE_HEADING_RULES:
         compliance[label] = any(hpat.search(h) for h in headings)
@@ -1044,6 +1644,7 @@ def scan_manuscript(path: pathlib.Path) -> dict[str, Any]:
     )
 
     table_lines = [idx for idx, ln in enumerate(lines, 1) if "|" in ln or "\\begin{tabular}" in ln]
+    proc_hits = scan_process_leakage_lines(lines, path.suffix, allow_draft_skeleton=allow_draft_skeleton)
     return {
         "file": str(path),
         "n_lines": len(lines),
@@ -1051,6 +1652,10 @@ def scan_manuscript(path: pathlib.Path) -> dict[str, Any]:
         "n_table_lines": len(table_lines),
         "leaks": leaks,
         "compliance": compliance,
+        "process_leakage": proc_hits,
+        "process_leakage_mode": "draft_skeleton_exempt" if allow_draft_skeleton else "strict",
+        "process_leakage_passed": allow_draft_skeleton or len(proc_hits) == 0,
+        "pdf_empty_pages": pdf_empty_pages,
     }
 
 
@@ -1536,6 +2141,213 @@ class PrecheckSelfTest(unittest.TestCase):
             tmp_path.unlink(missing_ok=True)
 
 
+
+    def test_process_leakage_wrapped_tex_and_cn(self) -> None:
+        raw = [
+            "Pending author sign-",
+            r"\emph{off}.",
+            "Pending author veri% tight",
+            "fication.",
+            "The author\u2019s final sign-off is still required.",
+            "Final human review, as noted above, remains outstanding.",
+            "待作者",
+            "确认。",
+        ]
+        hits = scan_process_leakage_lines(raw, ".tex")
+        self.assertGreaterEqual(len(hits), 5)
+        md_nested = ["10. Results:", "    > This is not an authorization", "    > to upload."]
+        self.assertEqual([h["rule"] for h in scan_process_leakage_lines(md_nested, ".md")], ["not_authorization_to_upload"])
+
+    def test_honest_disclosure_and_fences_not_flagged(self) -> None:
+        clean = [
+            "Permits awaiting final regulatory approval. In the final billing cycle, 20 invoices remain outstanding.",
+            "The 20 invoices in our final billing ledger remain outstanding.",
+            "Regulatory approval is pending, and 20 invoices remain outstanding.",
+            "An external audit succeeded, and 20 invoices remain outstanding.",
+            "Regulatory approval remains outstanding. Judicial review remains outstanding.",
+            "Code is planned for release and placeholder textual representations are used.",
+            "- Example:",
+            "  ```text",
+            "  DRAFT SKELETON",
+            "  ```",
+            "- Nested:",
+            "  > ```text",
+            "  > DRAFT SKELETON",
+            "  > ```",
+            "```markdown",
+            "    ```",
+            "> ```",
+            "DRAFT SKELETON",
+            "```",
+        ]
+        self.assertEqual(scan_process_leakage_lines(clean, ".md"), [])
+        mixed = ["We are awaiting final author approval and regulatory clearance."]
+        self.assertEqual([h["rule"] for h in scan_process_leakage_lines(mixed, ".tex")], ["awaiting_review_approval"])
+
+    def test_markdown_paragraph_boundaries(self) -> None:
+        for lines in (
+            ["- This is not an authorization", "- To upload the benchmark, follow the public instructions."],
+            ["> This is not an authorization", "To upload the benchmark, follow the public instructions."],
+            ["> This is not an authorization", "> > To upload the benchmark, follow the public instructions."],
+            ["## This is not an authorization", "To upload the benchmark, follow the public instructions."],
+        ):
+            with self.subTest(lines=lines):
+                self.assertEqual(scan_process_leakage_lines(lines, ".md"), [])
+        for lines in (
+            ["- This is not an authorization", "  to upload."],
+            ["10. Results:", "    > This is not an authorization", "    > to upload."],
+        ):
+            with self.subTest(lines=lines):
+                hits = scan_process_leakage_lines(lines, ".markdown")
+                self.assertEqual(
+                    [(hit["rule"], hit["line"], hit["end_line"]) for hit in hits],
+                    [("not_authorization_to_upload", len(lines) - 1, len(lines))],
+                )
+
+    def test_task_manuscript_link_titles_and_colon_paths(self) -> None:
+        from unittest import mock
+
+        task = (
+            "主稿 `./a.tex`，补稿 [文档](b.tex \"Supplementary manuscript\")，Manuscript:c.tex\n"
+            "附稿 [附录](<space dir/d.pdf> (Appendix))，`../source/f.typ`\n"
+            "研究报告 draft/report.md\n"
+            "链接 https://example.invalid/remote.md 与 mailto:remote.tex\n"
+            "输出报告：out/report.md\n"
+        )
+        workdir = pathlib.Path("work").absolute()
+        with mock.patch.object(pathlib.Path, "read_text", return_value=task):
+            targets = _extract_task_manuscript_targets(
+                workdir / "TASK.md", workdir, workdir / "out/report.md"
+            )
+        self.assertCountEqual(
+            targets,
+            [str(workdir / name) for name in ("a.tex", "b.tex", "c.tex", "space dir/d.pdf", "draft/report.md")]
+            + [str(workdir.parent / "source/f.typ")],
+        )
+
+    def test_allow_draft_skeleton_downgrade(self) -> None:
+        hits = scan_process_leakage_lines(["Final review remain outstanding."], ".tex", allow_draft_skeleton=True)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["severity"], "warning")
+
+    def test_pdf_fallback_chain_and_empty_pages(self) -> None:
+        import builtins
+        from types import SimpleNamespace
+        from unittest import mock
+
+        real_import = builtins.__import__
+        pages = [SimpleNamespace(get_text=lambda: "Page 1 ok"), SimpleNamespace(get_text=lambda: "")]
+        fake_fitz = SimpleNamespace(open=lambda _path: pages)
+
+        def import_candidate(name, *args, **kwargs):
+            if name in ("pypdf", "PyPDF2"):
+                raise ImportError(name)
+            if name == "fitz":
+                return fake_fitz
+            return real_import(name, *args, **kwargs)
+
+        timeout = subprocess.TimeoutExpired("pdftotext", 60)
+        with (
+            mock.patch.object(shutil, "which", return_value="pdftotext"),
+            mock.patch.object(subprocess, "run", side_effect=timeout) as run,
+            mock.patch.object(builtins, "__import__", side_effect=import_candidate),
+        ):
+            text, empty_pages = extract_pdf_text(pathlib.Path("paper.pdf"))
+            run.assert_called_once()
+        self.assertIn("Page 1 ok", text)
+        self.assertEqual(empty_pages, [2])
+
+    def test_exec_log_and_verdict_linkage(self) -> None:
+        from unittest import mock
+
+        strict_hit = {
+            "manuscripts": [{"file": "final/./paper.tex", "process_leakage": [{"severity": "blocker"}]}],
+            "n_summaries_loaded": 0,
+            "allow_draft_skeleton": False,
+            "process_leakage_blockers": 1,
+        }
+        strict_clean = {
+            **strict_hit,
+            "manuscripts": [{"file": "final/paper.tex", "process_leakage": []}],
+            "process_leakage_blockers": 0,
+        }
+
+        def event(status, result, cwd):
+            return (
+                f'exec\n/bin/zsh -lc "python3 submission_precheck.py final/paper.tex" in {cwd}\n'
+                f" {status} in 12ms:\n{json.dumps(result)}\n"
+            )
+
+        workdir = pathlib.Path("work")
+        prompt = "命令示例：\n" + event("succeeded", strict_clean, workdir)
+        echo = "--------\nuser\n" + prompt + "codex\n开始检查。\n"
+        strict_event = event("exited 1", strict_hit, workdir)
+        files = {
+            "TASK.md": "待审稿件 `final/paper.tex`。\n",
+            "prompt.md": prompt,
+            "real.log": echo + strict_event + event("succeeded", strict_clean, "other"),
+            "example.log": echo,
+            "traceback.log": strict_event + "user\nTraceback (most recent call last):\n",
+            "other.log": event("succeeded", strict_clean, "other"),
+        }
+        log_path = pathlib.Path("real.log")
+        prompt_path = pathlib.Path("prompt.md")
+        task_path = pathlib.Path("TASK.md")
+        pass_report = "# 报告\n报告正文。\n**总体判定：无阻断**\n"
+        self.assertEqual(parse_final_verdict(pass_report), (True, "无阻断"))
+
+        with (
+            mock.patch.object(pathlib.Path, "is_file", autospec=True, side_effect=lambda p: p.name in files),
+            mock.patch.object(pathlib.Path, "read_text", autospec=True, side_effect=lambda p, **_: files[p.name]),
+        ):
+            self.assertTrue(verify_cli_execution_log(log_path, prompt_path)[0])
+            self.assertFalse(verify_cli_execution_log(pathlib.Path("example.log"), prompt_path)[0])
+            self.assertFalse(verify_cli_execution_log(pathlib.Path("traceback.log"))[0])
+            ok, detail = parse_final_verdict(
+                pass_report, workdir=workdir, task_md=task_path, exec_log=log_path, prompt_file=prompt_path
+            )
+            self.assertFalse(ok)
+            self.assertIn("严格预检命中过程残留", detail)
+            ok, detail = parse_final_verdict(
+                pass_report, workdir=workdir, task_md=task_path, exec_log=pathlib.Path("other.log")
+            )
+            self.assertFalse(ok)
+            self.assertIn("缺少送审目标稿件", detail)
+
+    def test_exec_log_ignores_successful_auxiliary_calls(self) -> None:
+        from unittest import mock
+
+        def event(args: str, output: str, status: str = "succeeded") -> str:
+            return (
+                f'exec\n/bin/zsh -lc "PYTHONUTF8=1 python3 submission_precheck.py {args}" in work\n'
+                f" {status} in 25ms:\n{output}\n"
+            )
+
+        opts = {
+            "--selftest": "Ran 23 tests\nOK",
+            "--help": "usage: submission_precheck.py",
+            "-h": "usage: submission_precheck.py",
+            "--collect-protected TASK.md work out.md tracked.txt": "",
+            "--snapshot tracked.txt work snap.txt": "",
+            "--verify-exec-log audit.log prompt.md": "",
+            "--check-verdict report.md": '{"valid_report": true}',
+        }
+        auxiliaries = "".join(event(args, output) for args, output in opts.items())
+        data = {"manuscripts": [{"file": "a.tex"}], "n_summaries_loaded": 0}
+        scan = event("a.tex", json.dumps(data))
+        with mock.patch.object(pathlib.Path, "is_file", return_value=True):
+            for contents, expected in (
+                (auxiliaries + scan + event("--help", opts["--help"]), True),
+                (auxiliaries, False),
+                (auxiliaries + event("a.tex", "incomplete output"), False),
+                (scan + event("--selftest", "FAILED", "exited 1"), False),
+                (scan + event("'name --help draft.tex'", "incomplete output"), False),
+            ):
+                with self.subTest(expected=expected, contents=contents):
+                    with mock.patch.object(pathlib.Path, "read_text", return_value=contents):
+                        self.assertEqual(verify_cli_execution_log(pathlib.Path("run.log"))[0], expected)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("manuscripts", nargs="*", type=pathlib.Path, help="待审稿件路径")
@@ -1595,8 +2407,17 @@ def main() -> int:
         default=None,
         help="与 --snapshot 合用时忽略的新生成报告路径",
     )
+    ap.add_argument("--allow-draft-skeleton", action="store_true", help="骨架阶段豁免")
+    ap.add_argument("--exec-log", type=pathlib.Path, default=None, help="联动校验执行日志")
+    ap.add_argument("--prompt-file", type=pathlib.Path, default=None, help="剔除日志中的提示词")
+    ap.add_argument("--exec-workdir", type=pathlib.Path, default=None, help="覆盖日志文件实际副本根目录")
     ap.add_argument("--selftest", action="store_true", help="运行内置单元测试")
     args = ap.parse_args()
+
+    if args.exec_log is not None and args.check_verdict is None:
+        ap.error("--exec-log 须与 --check-verdict 合用")
+    if args.exec_log is None and (args.prompt_file is not None or args.exec_workdir is not None):
+        ap.error("--prompt-file 和 --exec-workdir 须与 --exec-log 合用")
 
     if args.selftest:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(PrecheckSelfTest)
@@ -1628,10 +2449,21 @@ def main() -> int:
         return 0
 
     if args.check_verdict is not None:
-        text = args.check_verdict.read_text(encoding="utf-8")
-        ok, detail = parse_final_verdict(
-            text, report_type=args.report_type, workdir=args.workdir, task_md=args.task_md
-        )
+        try:
+            text = args.check_verdict.read_text(encoding="utf-8")
+            ok, detail = parse_final_verdict(
+                text,
+                report_type=args.report_type,
+                workdir=args.workdir,
+                task_md=args.task_md,
+                exec_log=args.exec_log,
+                prompt_file=args.prompt_file,
+                report_path=args.check_verdict,
+                exec_workdir=args.exec_workdir,
+            )
+        except (OSError, UnicodeError) as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 2
         valid_format = detail in ("无阻断", "有阻断")
         print(
             json.dumps(
@@ -1654,14 +2486,28 @@ def main() -> int:
     if not args.manuscripts:
         ap.error("请提供至少一份待审稿件路径，或使用 --selftest / --check-verdict")
 
-    extracted_summaries = extract_json_metrics(args.summaries)
+    try:
+        extracted_summaries = extract_json_metrics(args.summaries)
+        scanned = [scan_manuscript(p, allow_draft_skeleton=args.allow_draft_skeleton) for p in args.manuscripts]
+    except (PdfExtractionError, OSError, UnicodeError, json.JSONDecodeError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
+    blockers = sum(
+        1 for m in scanned for item in m["process_leakage"] if item.get("severity") == "blocker"
+    )
+    warnings = sum(
+        1 for m in scanned for item in m["process_leakage"] if item.get("severity") == "warning"
+    )
     report = {
-        "manuscripts": [scan_manuscript(p) for p in args.manuscripts],
+        "manuscripts": scanned,
         "n_summaries_loaded": len(extracted_summaries),
         "summary_metrics": extracted_summaries,
+        "allow_draft_skeleton": bool(args.allow_draft_skeleton),
+        "process_leakage_blockers": blockers,
+        "process_leakage_warnings": warnings,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0
+    return 1 if blockers > 0 else 0
 
 
 if __name__ == "__main__":

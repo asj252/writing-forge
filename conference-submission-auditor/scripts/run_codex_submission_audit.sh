@@ -22,7 +22,7 @@ SKILL_MD="$(realpath "$SCRIPT_DIR/../SKILL.md")"
 PRECHECK_PY="$(realpath "$SCRIPT_DIR/submission_precheck.py")"
 TASK_MD="$(realpath "$1")"
 RAW_OUT_MD="$2"
-OUT_MD="$(realpath -m "$RAW_OUT_MD")"
+OUT_MD="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$RAW_OUT_MD")"
 WORKDIR="$(realpath "${3:-$(pwd)}")"
 EXTRA_INPUTS=("${@:4}")
 
@@ -32,7 +32,7 @@ MODEL="${CODEX_MODEL:-$EXPECTED_MODEL}"
 EFFORT="${CODEX_EFFORT:-$EXPECTED_EFFORT}"
 
 if [ "$MODEL" != "$EXPECTED_MODEL" ] || [ "$EFFORT" != "$EXPECTED_EFFORT" ]; then
-  echo "[ERROR] 严禁静默降级或替换模型/推理强度：仅允许 MODEL=$EXPECTED_MODEL 且 EFFORT=$EXPECTED_EFFORT（当前请求: MODEL=$MODEL, EFFORT=$EFFORT）。" >&2
+  echo "[ERROR] 严禁静默降级或替换模型/推理强度：仅允许 MODEL=$EXPECTED_MODEL 且 EFFORT=${EXPECTED_EFFORT}（当前请求: MODEL=$MODEL, EFFORT=${EFFORT}）。" >&2
   exit 2
 fi
 
@@ -148,7 +148,7 @@ done < "$TRACKED_FILES_LIST"
 
 cat > "$PROMPT_TMP" << EOF
 你是独立批判者 c（顶会论文提交审计员，执行 conference-submission-auditor 后三关硬核审计）。
-请严格遵照以下完整《conference-submission-auditor 技能规范》与《本次送审说明》，在只读模式下运行检查脚本（$PRECHECK_PY）并执行只读 Python 命令（严禁用 python - 从 stdin 阻塞读取）复算核对所有表格数字，严禁修改任何待审文件。
+请严格遵照以下完整《conference-submission-auditor 技能规范》与《本次送审说明》，在只读模式下运行检查脚本（${PRECHECK_PY}）并执行只读 Python 命令（严禁用 python - 从 stdin 阻塞读取）复算核对所有表格数字，严禁修改任何待审文件。
 执行约束：所有文件一律按 UTF-8 编码读取（Python 环境已设 PYTHONUTF8=1）；严禁启动或继续委派任何子代理（Subagents）；严禁读取 ~/.kaggle 等无关敏感目录；严禁执行任何 Git 写操作或文件修改（提交由外部派发脚本负责）。
 报告必须包含『一、』『二、』『三、』『四、』四个完整章节标题及各自实质审计正文（其中『一、』必须记录实际已执行的对账命令及包含『稿件数值 | 原件数值 | 差值 | 状态（PASS / MISMATCH）』的逐格核对表；差值列统一定义为『稿件数值 - 原件数值』或非负绝对差值『|稿件数值 - 原件数值|』），且全文最后一个非空行必须严格独占一行输出『**总体判定：无阻断**』或『**总体判定：有阻断**』（不得增减星号或附加标点）。
 
@@ -233,7 +233,7 @@ if ! python3 "$PRECHECK_PY" --verify-exec-log "$RUN_LOG" "$PROMPT_TMP"; then
 fi
 
 set +e
-python3 "$PRECHECK_PY" --check-verdict "$OUT_TMP" --report-type auditor --workdir "$WORKDIR" --task-md "$TASK_MD"
+python3 "$PRECHECK_PY" --check-verdict "$OUT_TMP" --report-type auditor --workdir "$WORKDIR" --task-md "$TASK_MD" --exec-log "$RUN_LOG" --prompt-file "$PROMPT_TMP"
 VAL_RC=$?
 set -e
 
@@ -261,5 +261,5 @@ if ! diff -u "$BEFORE_SNAP" "$AFTER_SNAP" >/dev/null; then
 fi
 
 if [ "${REQUIRE_NO_BLOCKERS:-0}" = "1" ]; then
-  python3 "$PRECHECK_PY" --check-verdict "$OUT_MD" --report-type auditor --workdir "$WORKDIR" --task-md "$TASK_MD" --require-pass >/dev/null
+  python3 "$PRECHECK_PY" --check-verdict "$OUT_MD" --report-type auditor --workdir "$WORKDIR" --task-md "$TASK_MD" --exec-log "$RUN_LOG" --prompt-file "$PROMPT_TMP" --require-pass >/dev/null
 fi

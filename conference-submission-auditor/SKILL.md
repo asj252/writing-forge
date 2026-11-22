@@ -17,6 +17,8 @@ description: "学术论文投稿后三关审计（三方数值脚本对账、数
      - 强制要求输出报告路径为全新的不存在文件（拒绝覆盖任何工作区内外的既有文件），并在审计前后对工作目录及送审说明中引用的全部外部输入文件执行 SHA-256 快照比对；
      - 当 CLI 非零退出或报告校验失败时，显式捕获退出码并将诊断日志持久化保存至 `<输出报告路径>.diag.log`；
      - **退出码契约**：默认 `0` 表示报告生成且通过格式与完整性校验（若设置 `REQUIRE_NO_BLOCKERS=1` 或向 `submission_precheck.py` 传 `--require-pass`，则仅在 `**总体判定：无阻断**` 时返回 `0`，有效 `**总体判定：有阻断**` 报告落盘后返回 `1`）；`2` 表示参数/路径冲突或报告校验未通过；`3` 表示未找到可执行 CLI 或缺少 `bwrap` 只读沙盒（未显式授权降级）；`4` 表示 CLI 执行或鉴权失败；`5` 表示只读快照校验失败。
+     - **稿件扫描退出码契约**：直接向 `submission_precheck.py` 传入待审稿件路径时，默认执行最终提交审查（Fail-Closed）。若 `process_leakage_blockers > 0`，先向 `stdout` 输出完整 JSON，再以退出码 `1` 退出。无过程残留阻断项时返回 `0`。显式传入 `--allow-draft-skeleton` 时，过程残留降级为告警并返回 `0`。如果待审 `.pdf` 的全部提取工具均不可用、失败或只能提取空白文本，或者命令行参数非法，则向 `stderr` 报错，返回 `2`，且不输出 JSON。
+     - `c` 收到过程残留退出码 `1` 时，须读取完整 JSON 并照常完成四节审计报告，在第三节与第四节将命中项标为 `[Blocker 阻断]`，末行判为 `**总体判定：有阻断**`。派发脚本通过 `--check-verdict --exec-log` 强制校验联动。
 2. **禁止肉眼跳读数字，必须脚本对账**：
    - 执行第四关与第六关时，`c` 必须先运行 `scripts/submission_precheck.py` 扫描稿件，并针对稿件引用的实验汇总文件（如 `summary_*.json`、`.csv`）运行只读 Python 对账命令，逐格核算差值，不得仅凭静态阅读宣称“数字一致”。
 3. **送审包纯净性**：
@@ -70,6 +72,12 @@ description: "学术论文投稿后三关审计（三方数值脚本对账、数
    - **Limitations（局限性独立小节）**：是否包含独立的 Limitations 节？内容是否诚实反映了实验的真实边界（如部分小模型在多估计格式下的解析截断率、固定采样温度的局限、特定语言或数据集范围），而非空洞套话？
    - **Ethical Considerations / Broader Impacts**：是否说明了数据集许可证、API 调用合规性与潜在伦理风险？
    - **Reproducibility Statement（可复现性要素）**：是否完整交代了提示词模板、采样参数（`temperature`, `top_p`, `max_tokens`, `seed`）、模型精确版本号（含日期后缀或快照名）及统计检验重跑方法？
+3. **投稿前审稿过程／内部工作流待办措辞零残留（Pre-Upload Process-Leakage Gate，违反记为 `[Blocker]`）**：
+   - 扫描拟直接上传至 SSRN、arXiv、PsyArXiv、ARR 或顶会的最终稿件（`.tex`、`.md`、`.typ`、`.pdf`）。预检剥离 `.tex` 未转义注释与轻量内联格式壳，按严格 CommonMark 容器规则屏蔽代码围栏示例，并按段落规范化中英文断行及连字符。命中任一项即记 `[Blocker]` 并判为 `**总体判定：有阻断**`。
+   - 英文典型拦截项包括 `awaiting final principal-review approval`、`awaiting final review`、`awaiting author sign-off`、`awaiting approval to upload` 等等待内部审查、终审、合著或出版签认的措辞，`not an authorization to upload`，审稿、批准或提交语境中的 `remain(s) outstanding`，以及 `pending author (verification|confirmation|sign-?off)`、`(author(['’]s)?|human) (final )?(review|approval|sign-?off|verification|confirmation) (is|are) (still )?(required|pending)`、`(the )?(author|human) must (confirm|verify|complete final verification)` 或 `must complete final verification`。草稿标记包括 `DRAFT SKELETON`、`NOT FOR UPLOAD`、全大写 `PLACEHOLDER` 及待填语境中的 `[placeholder]`、`placeholder (text|section|table|figure|tbd|here)\b`、`placeholder:`。中文典型拦截项包括「待作者确认」「待作者填入」「尚待终审」「不可上传」「草稿骨架」，跨行时仍须检查。
+   - 允许诚实的代码、数据和 AI 使用披露，例如 `planned for release`、`not yet publicly available`，也允许普通研究、财务和技术表述，例如 `awaiting judicial review`、`awaiting final regulatory approval`、`20 invoices remain outstanding`、`placeholder token`、`placeholder textual representations`、`placeholder figures of merit`。同一段落若同时出现合法披露与真实内部待办，仍须对待办记为阻断。复杂英语嵌套从句由 `c` 人工核查。
+   - 多页 `.pdf` 返回非空 `pdf_empty_pages` 时，在报告第三节列出所有未提取到文本的页码，并要求人工或 OCR 复核这些页面后确认覆盖情况。
+   - 仅骨架阶段可显式传入 `--allow-draft-skeleton`，把过程残留降级为告警，并在报告头部注明「骨架阶段豁免，不可上传」。默认最终提交审查一律 Fail-Closed 阻断。
 
 ---
 
@@ -84,7 +92,7 @@ description: "学术论文投稿后三关审计（三方数值脚本对账、数
 3. **三、双盲匿名与提交合规核对表（Anonymity & Compliance Checklist）**
    - 逐项列出 `scripts/submission_precheck.py` 与人工核查结果（`PASS / FAIL` 及行号）。
 4. **四、分级修复清单（Prioritized Fix List）**
-   - 按 **`[Blocker 阻断]`**（第四关数值 `MISMATCH`、正负号写反、公式与代码不符，以及第六关双盲泄漏或缺少必交合规小节导致的 `FAIL`——任何存在未豁免 `MISMATCH` 或 `FAIL` 的报告均必须判为 `**总体判定：有阻断**`）、**`[Major 重要]`**（符号未定义、退化情形未说明、图表自明性不足等不直接触发四/六关 `MISMATCH`/`FAIL` 的重要问题）、**`[Minor 建议]`**（图表 Caption 补充说明、排版微调）分类列出。
+   - 按 **`[Blocker 阻断]`**（第四关数值 `MISMATCH`、正负号写反、公式与代码不符，以及第六关双盲泄漏或缺少必交合规小节导致的 `FAIL`、审稿过程或内部待办措辞残留导致的 `FAIL`。任何存在未豁免 `MISMATCH` 或 `FAIL` 的报告均必须判为 `**总体判定：有阻断**`）、**`[Major 重要]`**（符号未定义、退化情形未说明、图表自明性不足等不直接触发四/六关 `MISMATCH`/`FAIL` 的重要问题）、**`[Minor 建议]`**（图表 Caption 补充说明、排版微调）分类列出。
 
 **末行独立判定铁律**：
 报告全文的**最后一个非空行**必须严格为以下二选一（不加尾随标点或解释文字，供自动化流水线 fail-closed 解析）：
