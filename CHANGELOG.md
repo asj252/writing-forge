@@ -2,6 +2,14 @@
 
 ## 0.3.1（未发布）
 
+### `source-faithful-slides`
+
+- 补充信息卡主题抽象阶差、零实词复述与零内部开发术语门禁（#90）。交付前运行纯 Python 标准库脚本 `scripts/card_copy_precheck.py`，与头图 skill 的副本逐字节一致，`--selftest` 的 76 项测试全部通过。脚本扫描 SVG 可见文字与无障碍文案，并复核 Markdown 嵌入片段的 `alt`，SVG 几何与样式属性独立于文案扫描。
+
+### `readme-header-design`
+
+- 补充主题与胶囊文案的抽象阶差、零回声及零内部开发术语门禁（#90）。渲染前后及交付嵌入片段的 `alt` 前运行纯 Python 标准库脚本 `scripts/card_copy_precheck.py`，与简报 skill 的副本逐字节一致，`--selftest` 的 76 项测试全部通过。脚本区分 SVG 可见文字、无障碍文案与几何和样式属性。
+
 ### `conference-submission-auditor`
 
 - 第六关新增投稿前审稿过程与内部待办措辞零残留门禁。最终稿命中时输出完整预检 JSON 并返回 `1`，显式传入 `--allow-draft-skeleton` 时降级为告警。

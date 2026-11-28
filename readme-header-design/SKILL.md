@@ -76,6 +76,8 @@ description: "为 GitHub 仓库设计 README 的 header/hero 静态 SVG 头图�
 
 ### 6. 画 SVG
 
+- 头图主题或胶囊与描述或细节须保持抽象阶差（#90）。主题确定读者视角或上位命题，描述补充具体用途、机制或边界，并做到零实词复述。读者可见的 `<text>`、`<tspan>`、`<title>`、`<desc>` 与 `aria-label` 严禁泄露 `viewBox`、`clipPath`、硬阴影、`#1A1423` 等色码、`V1`、`VS` 或内部工单代号。
+- 多卡片头图须把每张卡的标题与细节在同一个 `<g>` 内分组，用 `data-copy-role="title"` 和 `data-copy-role="detail"` 标注。也可随图提供结构化 JSON 清单，在每个卡片对象内完整列出标题与细节。
 - viewBox 宽 1200，高 300 到 420。文字与关键素材离画布边缘至少 48（常用 56 到 68，见文末「参考参数」）；背景与大块承载面板（如终端窗口、卡片外框）可以贴近边缘，但面板内的文字和关键素材离画布边缘仍要至少 48。
 - 文件骨架：`role="img"`、`aria-labelledby`，加上 `title` 和 `desc`。按角色给 `g` 命名，保证手改方便。
 - 绘制顺序：背景和主要结构线，仓库名和描述，真实项目素材，类别和元数据，最后才加仍然需要的装饰。到第四步已经清楚就停。
@@ -88,6 +90,7 @@ description: "为 GitHub 仓库设计 README 的 header/hero 静态 SVG 头图�
 
 ### 7. 渲染并检查
 
+- 渲染前后均须运行 `PYTHONUTF8=1 python3 scripts/card_copy_precheck.py hero.svg [cards.json ...]`，退出码为 `0` 方可进入第 8 步交付。命令在本 skill 安装目录运行，仅依赖 Python 3 标准库。无 Python 时按同口径逐卡人工复核。
 - 用 rsvg-convert 渲染成 PNG（`rsvg-convert hero.svg -o hero.png`）。没有时，可用带 librsvg 的 ImageMagick（`magick -background none hero.svg hero.png`；不加 `-background none` 时透明处会变成白底），或用 pip 把 cairosvg 安装到临时目录再渲染（`cairosvg hero.svg -o hero.png`）。按 900 像素宽预览并合成亮色（`#ffffff`）、暗色（`#0d1117`）GitHub 背景可直接运行：`rsvg-convert -w 900 -b "#ffffff" hero.svg -o hero-900-light.png` 与 `rsvg-convert -w 900 -b "#0d1117" hero.svg -o hero-900-dark.png`；或 `magick -background "#ffffff" hero.svg -resize 900x -flatten hero-900-light.png` 与 `magick -background "#0d1117" hero.svg -resize 900x -flatten hero-900-dark.png`；用 cairosvg 时跑 `cairosvg hero.svg --output-width 900 -o hero-900.png`（看亮暗背景可在最底层临时垫一层 `#ffffff` 或 `#0d1117` 矩形）。
 - 渲染引擎的字体和 GitHub 不同，且 librsvg 等渲染器可能整体不认多字体回退的 CSS `font-family` 栈（例如把等宽字体栈回退成比例无衬线字体 `Sans`）。依赖字宽的布局（如紧跟文字末尾的光标、按字符数算坐标的边框或对齐列）要留余量，或改用不依赖字宽的写法；最终以 GitHub 上的实际显示为准。
 - 检查：文字或路径被裁切；文字在 900 像素宽度下过小；亮色和暗色 GitHub 背景下的对比度（头图自带底色时，既查图内文字与底板、面板的对比度，也查圆角外缘、边框和阴影在亮暗背景合成图里的效果）；缺少 `title`、`desc`、`viewBox` 或 alt 文本；装饰抢了仓库名的位置。
@@ -98,7 +101,7 @@ description: "为 GitHub 仓库设计 README 的 header/hero 静态 SVG 头图�
 ### 8. 交付
 
 - 给出 SVG 文件路径和渲染预览。
-- 提供嵌入片段，alt 文本要有意义：
+- 提供嵌入片段，并写明有意义的 `alt` 文案。交付前须在本 skill 安装目录运行 `PYTHONUTF8=1 python3 scripts/card_copy_precheck.py <snippet.md ...>` 复核嵌入片段的 `alt` 文本，退出码为 `0` 方可交付（零回声、零开发术语）。
 
 ```
 <p align="center">
